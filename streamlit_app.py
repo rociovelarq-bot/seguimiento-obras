@@ -6,8 +6,10 @@ from tempfile import NamedTemporaryFile
 import pandas as pd
 import streamlit as st
 import altair as alt
+from openpyxl import Workbook
 
-from app import DB_PATH, Database, money, parse_date, write_project_xlsx
+APP_DIR = Path(__file__).resolve().parent
+DB_PATH = APP_DIR / "seguimiento_obras.db"
 
 
 st.set_page_config(page_title="Seguimiento de Obras", layout="wide")
@@ -35,7 +37,131 @@ def execute(query, params=()):
         conn.commit()
 
 
-Database(DB_PATH).conn.close()
+def migrate_db():
+    statements = [
+        """
+        CREATE TABLE IF NOT EXISTS obras (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            sucursal TEXT NOT NULL DEFAULT '',
+            nombre TEXT NOT NULL,
+            cliente TEXT NOT NULL DEFAULT '',
+            ubicacion TEXT NOT NULL DEFAULT '',
+            inicio TEXT NOT NULL DEFAULT '',
+            fin_previsto TEXT NOT NULL DEFAULT '',
+            estado TEXT NOT NULL DEFAULT 'En curso',
+            notas TEXT NOT NULL DEFAULT ''
+        )
+        """,
+        """
+        CREATE TABLE IF NOT EXISTS rubros (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            obra_id INTEGER NOT NULL,
+            nombre TEXT NOT NULL,
+            proveedor TEXT NOT NULL DEFAULT '',
+            descripcion TEXT NOT NULL DEFAULT '',
+            fecha_inicio TEXT NOT NULL DEFAULT '',
+            fecha_fin TEXT NOT NULL DEFAULT '',
+            avance REAL NOT NULL DEFAULT 0,
+            finalizado INTEGER NOT NULL DEFAULT 0,
+            UNIQUE (obra_id, nombre)
+        )
+        """,
+        """
+        CREATE TABLE IF NOT EXISTS presupuesto_items (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            obra_id INTEGER NOT NULL,
+            rubro TEXT NOT NULL,
+            proveedor TEXT NOT NULL DEFAULT '',
+            item TEXT NOT NULL DEFAULT '',
+            descripcion TEXT NOT NULL DEFAULT '',
+            cantidad REAL NOT NULL DEFAULT 0,
+            unidad TEXT NOT NULL DEFAULT '',
+            precio_unitario REAL NOT NULL DEFAULT 0,
+            mano_obra_unitario REAL NOT NULL DEFAULT 0,
+            estado TEXT NOT NULL DEFAULT 'En analisis',
+            fecha_inicio TEXT NOT NULL DEFAULT '',
+            fecha_fin TEXT NOT NULL DEFAULT '',
+            avance REAL NOT NULL DEFAULT 0,
+            predecesora_id INTEGER,
+            recurso TEXT NOT NULL DEFAULT '',
+            prioridad TEXT NOT NULL DEFAULT 'Normal',
+            costo_real REAL NOT NULL DEFAULT 0,
+            tipo_tarea TEXT NOT NULL DEFAULT 'Tarea'
+        )
+        """,
+        """
+        CREATE TABLE IF NOT EXISTS certificaciones (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            obra_id INTEGER NOT NULL,
+            numero TEXT NOT NULL,
+            fecha TEXT NOT NULL,
+            periodo TEXT NOT NULL DEFAULT '',
+            rubro TEXT NOT NULL DEFAULT '',
+            proveedor TEXT NOT NULL DEFAULT '',
+            porcentaje REAL NOT NULL DEFAULT 0,
+            monto REAL NOT NULL DEFAULT 0,
+            estado TEXT NOT NULL DEFAULT 'Pendiente',
+            es_final INTEGER NOT NULL DEFAULT 0
+        )
+        """,
+    ]
+    with sqlite3.connect(DB_PATH) as conn:
+        for statement in statements:
+            conn.execute(statement)
+        conn.commit()
+
+
+migrate_db()
+
+
+def money(value):
+    return f"$ {float(value or 0):,.2f}".replace(",", "X").replace(".", ",").replace("X", ".")
+
+
+def parse_date(value):
+    try:
+        return datetime.strptime(value, "%Y-%m-%d").date()
+    except (TypeError, ValueError):
+        return None
+
+
+def write_project_xlsx(path: Path, obra, rubros, items, certs):
+    wb = Workbook()
+    ws = wb.active
+    ws.title = "Resumen"
+    ws.append(["COTO C.I.C.S.A."])
+    ws.append(["Obra", f"Sucursal {obra['sucursal']} - {obra['nombre']}"])
+    ws.append([])
+    ws.append(["Rubro", "Proveedor", "Total", "Incidencia"])
+    totals = {}
+    providers = {r["nombre"]: r.get("proveedor", "") for r in rubros}
+    for item in items:
+        totals[item["rubro"]] = totals.get(item["rubro"], 0) + (item["cantidad"] or 0) * ((item["precio_unitario"] or 0) + (item["mano_obra_unitario"] or 0))
+    total_general = sum(totals.values()) or 1
+    for rubro, total in totals.items():
+        ws.append([rubro, providers.get(rubro, ""), total, total / total_general])
+
+    gantt = wb.create_sheet("Gantt")
+    gantt.append(["Rubro", "Item", "Descripcion", "Inicio", "Fin", "Avance", "Predecesora", "Recurso", "Prioridad", "Costo plan", "Costo real", "Desvio", "Estado"])
+    for item in items:
+        planned = (item["cantidad"] or 0) * ((item["precio_unitario"] or 0) + (item["mano_obra_unitario"] or 0))
+        gantt.append([item["rubro"], item["item"], item["descripcion"], item["fecha_inicio"], item["fecha_fin"], item["avance"], item.get("predecesora_id"), item.get("recurso", ""), item.get("prioridad", ""), planned, item.get("costo_real", 0), f"=K{gantt.max_row + 1}-J{gantt.max_row + 1}", status_for_task(item)])
+
+    cert_sheet = wb.create_sheet("Certificaciones")
+    cert_sheet.append(["Numero", "Fecha", "Periodo", "Rubro", "Proveedor", "%", "Monto", "Estado", "Final"])
+    for cert in certs:
+        cert_sheet.append([cert["numero"], cert["fecha"], cert["periodo"], cert["rubro"], cert["proveedor"], cert["porcentaje"], cert["monto"], cert["estado"], "Si" if cert["es_final"] else ""])
+
+    for rubro in [r["nombre"] for r in rubros]:
+        sheet = wb.create_sheet(rubro[:31])
+        sheet.append(["COTO C.I.C.S.A.", "", "PROVEEDOR", providers.get(rubro, "")])
+        sheet.append(["PLANILLA DE COMPUTO Y PRESUPUESTO"])
+        sheet.append([])
+        sheet.append(["ITEM", "DESCRIPCION", "UN.", "COMP.", "P. UNIT MAT.", "TOTAL MAT.", "P. UNIT MO", "TOTAL MO", "TOTAL ITEM"])
+        for item in [i for i in items if i["rubro"] == rubro]:
+            row_num = sheet.max_row + 1
+            sheet.append([item["item"], item["descripcion"], item["unidad"], item["cantidad"], item["precio_unitario"], f"=D{row_num}*E{row_num}", item["mano_obra_unitario"], f"=D{row_num}*G{row_num}", f"=F{row_num}+H{row_num}"])
+    wb.save(path)
 
 
 def parse_float(value):
